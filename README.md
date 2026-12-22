@@ -12,7 +12,9 @@
 
 [![Deploy with Vercel](https://vercel.com/button)](https://vercel.com/new/clone?repository-url=https://github.com/Daniel5569/security-compliance-evidence-automation)
 
-A production-shaped compliance operations console for tracking SOC 2, ISO 27001, and customer security review evidence — with control readiness, reviewer workflows, gap analysis, package builder, and a tamper-evident hash-chained audit trail.
+A demo console for tracking SOC 2, ISO 27001 and customer security review evidence: control readiness, reviewer decisions, gaps, and an audit log linked by hashes.
+
+> **What it is today:** a screen with invented controls and evidence. **It does not collect evidence automatically**, and it has not been used in an audit. **The live demo does not include the audit API:** `/api/audit` and `/api/audit/verify` answer 404 there (checked on 22 December 2026). To see saving and verification, run the project with your own Neon database. The API has no login: do not expose it.
 
 Built as a portfolio demo targeting B2B SaaS companies where security reviews and evidence management are often handled manually in spreadsheets.
 
@@ -52,7 +54,7 @@ Then run `npm run db:push` to push the schema. Reviewer actions will now persist
 | **Dashboard** | Framework readiness scores, evidence queue, reviewer decisions (approve / request changes / reject), gap panel |
 | **Controls** | 24 controls mapped to SOC 2 / ISO 27001 / Customer Review with requirements, owners, and readiness status |
 | **Gaps** | Severity-ranked gap list with owner, impact, reason, and next action |
-| **Package** | Customer security review package builder — readiness gate (≥85% approved, 0 high gaps, ≤2 pending), included/excluded evidence, redaction status |
+| **Package** | Preview of a customer security review package (no file is exported) — readiness gate (≥85% approved, 0 high gaps, ≤2 pending), included/excluded evidence, redaction status |
 | **Audit log** | Hash-chained event log with chain integrity verification badge |
 
 ## Architecture
@@ -94,11 +96,10 @@ Then run `npm run db:push` to push the schema. Reviewer actions will now persist
 
 Every action in the audit log is linked into a SHA-256 hash chain. Each event stores:
 
-- its own payload hash
 - the hash of the previous event
 - `chainHash = SHA-256(payload | previousHash)`
 
-Reviewer actions write each new chained event to Neon via `POST /api/audit`. The server appends to the chain by fetching the previous tail hash from the DB, computing `SHA-256(payload | previousHash)`, and inserting the full `ChainedAuditEvent` row. A public `GET /api/audit/verify` endpoint re-reads all rows and re-walks the chain, returning `{ valid, totalEvents, firstBrokenAt }` — verifiable by any HTTP client without the UI.
+Reviewer actions write each new chained event to Neon via `POST /api/audit`. The server appends to the chain by fetching the previous tail hash from the DB, computing `SHA-256(payload | previousHash)`, and inserting the full `ChainedAuditEvent` row. The `GET /api/audit/verify` endpoint re-reads all rows and re-walks the chain, returning `{ valid, totalEvents, firstBrokenAt }` — so any HTTP client can run the check without the UI.
 
 ## Tech stack
 
@@ -115,8 +116,9 @@ Reviewer actions write each new chained event to Neon via `POST /api/audit`. The
 ## Running tests
 
 ```bash
-npm run check         # lint + type check + tests + build
-npm test              # unit tests only (Vitest)
+npm run lint          # ESLint
+npm test              # unit tests (Vitest)
+npm run build         # production build + type check
 npm run db:push       # push schema to Neon (requires DATABASE_URL)
 ```
 
@@ -132,20 +134,22 @@ Seed controls, evidence items, owners, and the pre-loaded audit events are deter
 
 **Q: Why hash-chain audit events instead of relying on database timestamps and row versioning?**
 
-Database timestamps can be updated by anyone with write access to the database — including migrations, admin scripts, and ORM bugs. A hash chain makes each event's integrity dependent on all previous events: changing or deleting any record breaks the chain at that point, and the break is detectable by re-running the verification function over the full sequence. Timestamps and row versions prove when a row was written; a hash chain proves the sequence has not been altered after the fact.
+Database timestamps can be updated by anyone with write access to the database — including migrations, admin scripts, and ORM bugs. A hash chain makes each event's integrity dependent on all previous events: changing a hashed field, or deleting a record in the middle, breaks the chain at that point, and re-running the verification finds it. It does not notice if the last records are removed, or if someone with write access recalculates the whole chain.
 
 **Q: Why build this instead of using a managed tool like Vanta or Drata?**
 
-Vanta and Drata are excellent products for teams that want to get to SOC 2 with minimal engineering effort. This codebase targets a different audience: compliance engineers who want to understand what the underlying data model and audit trail look like, and founders who want a lightweight internal tool they control rather than a SaaS subscription per-seat cost. It is also a portfolio demo that shows production-shaped architecture patterns — hash-chained audit trails and reviewer workflows — not a claim that everyone should build their own compliance platform.
+Vanta and Drata are excellent products for teams that want to get to SOC 2 with minimal engineering effort. This codebase targets a different audience: compliance engineers who want to understand what the underlying data model and audit trail look like, and founders who want a lightweight internal tool they control rather than a SaaS subscription per-seat cost. It is a portfolio demo, not a claim that everyone should build their own compliance platform.
 
 **Q: What does tamper-evident mean in practice — can the hash chain detect all tampering?**
 
-The chain detects any modification to a stored event that changes the data used to compute its hash (actor, action, target, timestamps, previous hash). It does not prevent tampering — someone with database write access can still overwrite rows. What it guarantees is that tampering is detectable: the verify endpoint re-derives each hash from the stored fields and checks it against the stored chain hash. If they diverge, the response includes the sequence number of the first broken link. The chain is a detection mechanism, not an access control.
+The chain detects any modification to a stored event that changes the data used to compute its hash (id, timestamp, actor, action, target, before and after status, previous hash). The reviewer's note is not part of the hash, so a changed note is not detected. It does not prevent tampering — someone with database write access can still overwrite rows. The verify endpoint re-derives each hash from the stored fields and checks it against the stored chain hash. If they diverge, the response includes the sequence number of the first broken link. The chain is a detection mechanism, not an access control.
 
-**Q: Why scheduled jobs for evidence collection instead of event-driven updates?**
+**Q: Why would evidence collection use scheduled jobs instead of event-driven updates?**
+
+This is a design choice for a future version: no collector exists in this repo.
 
 Evidence typically comes from external systems (ticketing tools, cloud provider dashboards, access review exports) that do not emit webhooks on every change. A scheduled pull model works with any source that has a read API, regardless of whether it supports push events. It also makes the ingestion pipeline deterministic and testable — run the collector at T, get the same evidence snapshot, verify the hash chain covers the run. An event-driven model would require webhook receivers, retry queues, and deduplication logic for each source system.
 
 **Q: What is a security package — who receives it and in what format?**
 
-A security package is a point-in-time export of evidence for a specific control set, formatted for a customer or auditor. In practice this is a ZIP of evidence artifacts (screenshots, policy documents, export CSVs) plus a cover page listing control IDs, evidence references, and review status. B2B SaaS companies produce these for enterprise customers who ask for security documentation before signing a contract. The package builder in this system assembles the export from the evidence already stored in the database rather than requiring manual collection each time.
+A security package is a point-in-time export of evidence for a specific control set, formatted for a customer or auditor. In practice this is a ZIP of evidence artifacts (screenshots, policy documents, export CSVs) plus a cover page listing control IDs, evidence references, and review status. B2B SaaS companies produce these for enterprise customers who ask for security documentation before signing a contract. The package builder in this demo only shows which evidence would go in; it does not produce the ZIP.
